@@ -10,7 +10,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 use viso_core::poh::{blind_request, encode_reply_token, finalize_attestation, PohIssuer};
 
-use crate::{hex, Badge, Cert, Credential};
+use crate::{hex, Badge, Cert, Credential, Revocation};
 
 /// Viso's sign-in proof: `persona` delegates `app_key` for `app_path`.
 pub fn cert(persona: &SigningKey, app_key: &SigningKey, app_path: &str) -> Cert {
@@ -73,4 +73,12 @@ pub fn cert_at(persona: &SigningKey, app_key: &SigningKey, base: &str, ts: u64) 
     let challenge = format!("wd1.{}.fake", hex(app_key.verifying_key().as_bytes()));
     let msg = whoiam_delegation::connect_message(persona.verifying_key().as_bytes(), base, &challenge, ts);
     Cert { base: base.into(), challenge, ts, sig: hex(&persona.sign(&msg).to_bytes()) }
+}
+
+/// Viso's "revoke" on the Authorized apps page: `persona` revokes `app_key` at `ts`.
+pub fn revocation(persona: &SigningKey, app_key: &SigningKey, ts: u64) -> Revocation {
+    use viso_core::{app_keys::{revoked_slot, REVOKED_CONTENT}, state::sign_slot};
+    let app_key = app_key.verifying_key().to_bytes();
+    let slot = sign_slot(persona, &revoked_slot(&hex(&app_key)), ts, REVOKED_CONTENT.to_vec());
+    Revocation { persona: persona.verifying_key().to_bytes(), app_key, ts, sig: slot.sig }
 }

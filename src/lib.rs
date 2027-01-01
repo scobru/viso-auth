@@ -5,7 +5,8 @@
 //! `docs/dapp-integration.md` §5–6 in github.com/scobru/viso.
 //!
 //! Everything is in the [`Credential`], so a contract checks it from the
-//! write alone: no read of the persona's Viso contract, no clock.
+//! write alone: no read of the persona's Viso contract, no clock. So it cannot
+//! see that the persona revoked the app key: pass that in as a [`Revocation`].
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -57,7 +58,8 @@ pub enum Proof {
 impl Credential {
     /// Checks the credential for the app served at `app_path`
     /// (`/v1/contract/web/<id>/`) against Viso's pinned issuers and the
-    /// Freenet ghostkey master key.
+    /// Freenet ghostkey master key. Does not know about revocations: see
+    /// [`Revocation::voids`].
     pub fn check(&self, app_path: &str) -> Result<Editor, String> {
         self.check_with(app_path, POH_ISSUERS)
     }
@@ -86,8 +88,38 @@ impl Credential {
 
 /// The site owner's enrolment needs no badge: checks only that `cert` is
 /// `owner`'s delegation for `app_path` and returns the app key it names.
+/// Does not know about revocations: see [`Revocation::voids`].
 pub fn owner_app_key(owner: &[u8; 32], app_path: &str, cert: &Cert) -> Result<VerifyingKey, String> {
     whoiam_delegation::check(&hex(owner), app_path, cert)
+}
+
+/// A persona's revocation of an app key: the `revoked:<app key hex>` slot of
+/// its Viso contract. Anyone can hand it over, it verifies offline.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Revocation {
+    pub persona: [u8; 32],
+    pub app_key: [u8; 32],
+    /// The slot's time, in the same ms clock as [`Cert::ts`].
+    pub ts: u64,
+    pub sig: Signature,
+}
+
+impl Revocation {
+    /// Checks the persona's signature. Do this before storing a revocation or
+    /// relying on [`Revocation::voids`].
+    pub fn check(&self) -> Result<(), String> {
+        let persona = VerifyingKey::from_bytes(&self.persona).map_err(|e| e.to_string())?;
+        viso_core::app_keys::check_revocation(&persona, &hex(&self.app_key), self.ts, &self.sig)
+    }
+
+    /// Whether this (checked) revocation voids `persona`'s `cert`: same app key,
+    /// signed at or before the revocation. A later sign-in is valid again.
+    pub fn voids(&self, persona: &[u8; 32], cert: &Cert) -> bool {
+        // The persona must match: anyone can sign a revocation naming another's app key.
+        self.persona == *persona
+            && viso_core::app_keys::app_key_of(&cert.challenge) == Some(hex(&self.app_key))
+            && cert.ts <= self.ts
+    }
 }
 
 impl Editor {
@@ -177,6 +209,34 @@ mod tests {
             viso_core::ghostkey::bundle_from_sign_result(scoped, sig, gcert.to_armored_string().unwrap()).unwrap();
         let cred = Credential { persona: pk, cert: cert(&persona, &app), badge: Badge::Ghostkey(bundle) };
         assert!(cred.check(APP).unwrap_err().contains("chain"));
+    }
+
+    #[test]
+    fn revocation_voids_older_certs_of_that_persona_and_key_only() {
+        let [persona, app, other] = [1u8, 2, 3].map(|b| SigningKey::from_bytes(&[b; 32]));
+        let pk = persona.verifying_key().to_bytes();
+        let at = |ts| crate::fixtures::cert_at(&persona, &app, &format!("http://127.0.0.1:7509{APP}"), ts);
+        let rev = crate::fixtures::revocation(&persona, &app, 100);
+        rev.check().unwrap();
+
+        assert!(rev.voids(&pk, &at(99)));
+        assert!(rev.voids(&pk, &at(100)));
+        assert!(!rev.voids(&pk, &at(101)), "signed in again");
+        assert!(!rev.voids(&pk, &cert(&persona, &other)), "other app key");
+
+        // hex case in the challenge does not dodge the revocation
+        let mut upper = at(99);
+        upper.challenge = format!("wd1.{}.n1", hex(app.verifying_key().as_bytes()).to_uppercase());
+        assert!(rev.voids(&pk, &upper));
+
+        // someone else's valid revocation naming this app key
+        let foreign = crate::fixtures::revocation(&other, &app, 100);
+        foreign.check().unwrap();
+        assert!(!foreign.voids(&pk, &at(99)));
+
+        assert!(Revocation { persona: pk, ..foreign }.check().is_err(), "forged persona");
+        assert!(Revocation { ts: 101, ..rev.clone() }.check().is_err(), "moved time");
+        assert!(Revocation { app_key: other.verifying_key().to_bytes(), ..rev }.check().is_err(), "other key");
     }
 
     #[test]
